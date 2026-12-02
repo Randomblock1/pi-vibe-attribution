@@ -1,0 +1,76 @@
+{
+  "client": "vibe 3.2.0 (headless, programmatic entrypoint)",
+  "capturedAt": "2026-12-02",
+  "requestHeaderNames": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-affinity"
+  ],
+  "userAgent": "mistral-client-python/Mistral-Vibe/3.2.0",
+  "bodyKeys": [
+    "messages",
+    "metadata",
+    "model",
+    "parallel_tool_calls",
+    "stream",
+    "temperature",
+    "tools"
+  ],
+  "metadataKeys": [
+    "agent_entrypoint",
+    "agent_version",
+    "arch",
+    "call_source",
+    "call_type",
+    "client_name",
+    "client_version",
+    "host_kind",
+    "message_id",
+    "os",
+    "os_version",
+    "session_id",
+    "terminal_emulator",
+    "version"
+  ],
+  "metadata": {
+    "agent_entrypoint": "programmatic",
+    "agent_version": "3.2.0",
+    "client_name": "vibe_programmatic",
+    "client_version": "3.2.0",
+    "os": "darwin",
+    "arch": "arm64",
+    "os_version": "27.2.1",
+    "version": "3.2.0",
+    "terminal_emulator": "iterm2",
+    "session_id": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "call_type": "main_call",
+    "call_source": "vibe_code",
+    "host_kind": "local",
+    "message_id": "user-turn-ffff-1"
+  },
+  "idPatterns": {
+    "session_id": "uuid-shape",
+    "message_id": "user-turn-<hex>-<n>"
+  },
+  "temperature": 1,
+  "stream": true,
+  "parallelToolCalls": true,
+  "maxTokensSent": false,
+  "messageCount": 2,
+  "toolCount": 10,
+  "tui": {
+    "client": "vibe 3.2.0 (TUI, cli entrypoint)",
+    "capturedVia": "script(1) PTY against a capture server",
+    "userAgent": "mistral-client-python/Mistral-Vibe/3.2.0",
+    "agent_entrypoint": "cli",
+    "client_name": "vibe_rs",
+    "call_type": "main_call",
+    "messageIdPattern": "rs-<hex>"
+  }
+}

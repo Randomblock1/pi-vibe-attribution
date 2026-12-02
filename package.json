@@ -1,0 +1,51 @@
+{
+  "name": "pi-vibe-attribution",
+  "version": "0.1.0",
+  "description": "Attribute pi's Mistral requests to your Vibe plan, the way Vibe does",
+  "type": "module",
+  "license": "MIT",
+  "author": "Randomblock1",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "mistral",
+    "vibe",
+    "attribution",
+    "billing"
+  ],
+  "files": [
+    "extensions",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/vibe-attribution.ts"
+    ]
+  },
+  "homepage": "https://github.com/Randomblock1/pi-vibe-attribution#readme",
+  "bugs": {
+    "url": "https://github.com/Randomblock1/pi-vibe-attribution/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Randomblock1/pi-vibe-attribution.git"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "capture": "node test/support/capture.mjs",
+    "diff:capture": "node test/differential/capture-vibe.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@types/node": "^24.19.4",
+    "typescript": "^7.0.2"
+  }
+}
