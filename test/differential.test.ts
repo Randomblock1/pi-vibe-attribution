@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { model, payload, started } from "./support/harness.ts";
+import { agentRequest, payload, started } from "./support/harness.ts";
 
 const fixture = JSON.parse(
 	readFileSync(new URL("./differential/vibe-3.2.0-headless.json", import.meta.url), "utf8"),
@@ -23,9 +23,7 @@ const fixture = JSON.parse(
 	metadata: Record<string, string>;
 	idPatterns: Record<string, string>;
 	temperature: number;
-	stream: boolean;
 	parallelToolCalls: boolean;
-	maxTokensSent: boolean;
 	tui: {
 		client: string;
 		userAgent: string;
@@ -43,33 +41,28 @@ const ID_PATTERNS: Record<string, RegExp> = {
 };
 
 /** The request our extension produces for the same logical call Vibe made. */
-function shape(mode: string) {
-	const { emit } = started({ mode });
-	const headers: Record<string, string> = {};
-	emit("before_provider_headers", { headers }, { model: model() });
-	const body = emit(
-		"before_provider_request",
-		{ payload: payload({ stream: true, tools: [{ type: "function", function: { name: "bash" } }] }) },
-		{ model: model() },
-	) as Record<string, unknown>;
-	return { headers, body, metadata: body.metadata as Record<string, string> };
+async function shape(mode: string) {
+	const request = await agentRequest(started({ mode }), {
+		body: payload({ stream: true, tools: [{ type: "function", function: { name: "bash" } }] }),
+	});
+	assert.ok(request.metadata);
+	return { ...request, metadata: request.metadata };
 }
 
-test(`matches the captured request (${fixture.client})`, () => {
-	const { headers, body, metadata } = shape("print");
+test(`matches the captured request (${fixture.client})`, async () => {
+	const { headers, body, metadata } = await shape("print");
 
 	assert.equal(headers["User-Agent"], fixture.userAgent, "the UA is byte-for-byte Vibe's");
 	assert.equal(headers["x-affinity"], metadata.session_id, "affinity is the session id");
 
+	// The key set also rules out pi-ai's promptCacheKey and its default maxTokens.
 	assert.deepEqual(Object.keys(body).sort(), fixture.bodyKeys, "same fields, no pi-ai extras");
 	assert.equal(body.temperature, fixture.temperature);
-	assert.equal(body.stream, fixture.stream);
 	assert.equal(body.parallel_tool_calls, fixture.parallelToolCalls);
-	assert.equal(body.max_tokens !== undefined, fixture.maxTokensSent);
 });
 
-test("sends the same metadata fields with the same values", () => {
-	const { metadata } = shape("print");
+test("sends the same metadata fields with the same values", async () => {
+	const { metadata } = await shape("print");
 
 	assert.deepEqual(Object.keys(metadata).sort(), fixture.metadataKeys);
 
@@ -95,8 +88,8 @@ test("sends the same metadata fields with the same values", () => {
 	}
 });
 
-test(`matches the TUI capture (${fixture.tui.client})`, () => {
-	const { headers, metadata } = shape("tui");
+test(`matches the TUI capture (${fixture.tui.client})`, async () => {
+	const { headers, metadata } = await shape("tui");
 	assert.equal(headers["User-Agent"], fixture.tui.userAgent);
 	assert.equal(metadata.agent_entrypoint, fixture.tui.agent_entrypoint);
 	assert.equal(metadata.client_name, fixture.tui.client_name);
@@ -104,8 +97,8 @@ test(`matches the TUI capture (${fixture.tui.client})`, () => {
 	assert.match(metadata.message_id, ID_PATTERNS[fixture.tui.messageIdPattern]!);
 });
 
-test("uses the id shapes Vibe's client of that mode mints", () => {
-	assert.match(shape("print").metadata.session_id, ID_PATTERNS[fixture.idPatterns.session_id]!);
-	assert.match(shape("print").metadata.message_id, ID_PATTERNS[fixture.idPatterns.message_id]!);
-	assert.match(shape("tui").metadata.message_id, /^rs-[0-9a-f]+$/, "the TUI mints rs-<nanos>");
+test("uses the id shapes Vibe's headless client mints", async () => {
+	const { metadata: headless } = await shape("print");
+	assert.match(headless.session_id, ID_PATTERNS[fixture.idPatterns.session_id]!);
+	assert.match(headless.message_id, ID_PATTERNS[fixture.idPatterns.message_id]!);
 });

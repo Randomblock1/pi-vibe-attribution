@@ -55,18 +55,34 @@ export function payload(over: Record<string, unknown> = {}) {
 	};
 }
 
+type TestBody = Record<string, unknown>;
+type TestModel = ReturnType<typeof model>;
+type TestHeaders = Record<string, string>;
+type TestOptions = Record<string, unknown> & {
+	headers?: TestHeaders;
+	onPayload?: (body: TestBody, sentModel: TestModel) => unknown;
+	transformHeaders?: (headers: TestHeaders) => TestHeaders;
+};
+
+/** The bits of ModelRuntime.prepareRequest this extension relies on. */
+export function testRuntime() {
+	return {
+		isUsingSubscription: (provider: string) => provider === "other-subscription",
+		prepareRequest: async (m: TestModel, options: TestOptions = {}) => {
+			const { transformHeaders, ...rest } = options;
+			return {
+				model: m,
+				options: transformHeaders ? { ...rest, headers: transformHeaders(rest.headers ?? {}) } : options,
+			};
+		},
+	};
+}
+
 export function context(
 	over: { sessionId?: string; mode?: string; runtime?: unknown; registry?: unknown } = {},
 ) {
 	const notifications: string[] = [];
-	const runtime = over.runtime ?? {
-		isUsingSubscription: () => false,
-		prepareRequest: async (m: unknown, o: Record<string, unknown> | undefined) => ({
-			provider: {},
-			model: m,
-			options: o ?? {},
-		}),
-	};
+	const runtime = over.runtime ?? testRuntime();
 	const modelRegistry = over.registry ?? { runtime };
 	return {
 		ctx: {
@@ -76,7 +92,7 @@ export function context(
 			ui: { notify: (message: string) => notifications.push(message) },
 		},
 		notifications,
-		runtime: runtime as { isUsingSubscription: (id: string) => boolean; prepareRequest?: unknown },
+		runtime: runtime as ReturnType<typeof testRuntime>,
 		modelRegistry: modelRegistry as Record<string, unknown>,
 	};
 }
@@ -88,4 +104,27 @@ export function started(options: Parameters<typeof context>[0] = {}) {
 	api.emit("session_start", {}, c.ctx);
 	api.emit("before_agent_start");
 	return { ...api, ...c };
+}
+
+/** Pi's payload/header hooks see the selection, but the runtime sends the resolved model. */
+export async function agentRequest(
+	session: ReturnType<typeof started>,
+	{ selected = model(), resolved = selected, body = payload(), options = {} }: {
+		selected?: TestModel;
+		resolved?: TestModel;
+		body?: TestBody;
+		options?: TestOptions;
+	} = {},
+) {
+	const prepared = await session.runtime.prepareRequest(resolved, {
+		sessionId: session.ctx.sessionManager.getSessionId(),
+		...options,
+		transformHeaders: (headers) => {
+			session.emit("before_provider_headers", { headers }, { model: selected });
+			return headers;
+		},
+		onPayload: (payload) => session.emit("before_provider_request", { payload }, { model: selected }),
+	});
+	const out = (await prepared.options.onPayload?.(body, resolved) ?? body) as TestBody;
+	return { body: out, headers: prepared.options.headers ?? {}, metadata: out.metadata as Record<string, string> | undefined };
 }

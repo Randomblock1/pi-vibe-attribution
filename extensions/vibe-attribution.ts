@@ -3,20 +3,15 @@
  * headers the Vibe CLI sends, which is what moves billing to the Vibe plan. The
  * README covers what is sent and why; references below point at Vibe's sources.
  *
- * Three entry points, because no single one sees every request:
- *
- *   before_provider_headers  UA + x-affinity for the agent loop
- *   before_provider_request  metadata for the agent loop; only it can tell a run's
- *                            first request (`main_call`) from the ones after it
- *   prepareRequest wrapper   everything else (compaction, the cache warmer, other
- *                            extensions' `streamSimple` calls), as `secondary_call`
- *
- * pi runs the agent's own `before_provider_request` inside the `onPayload` this
- * wrapper chains onto, so agent-loop bodies are already stamped when it sees them.
+ * The prepareRequest wrapper decorates the resolved model's headers and onPayload.
+ * The agent's before_provider_request hook runs inside that callback and identifies
+ * agent-loop calls. Compaction, cache warming and utility calls are secondary.
+ * The public hooks also cover direct agent calls when prepareRequest is unavailable.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { arch as osArch, homedir, release as osRelease } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
@@ -135,20 +130,11 @@ type PreparedRequest = {
 
 type Body = Record<string, unknown>;
 
-/** `inactive` until a session starts; `fallback` when only `ModelRegistry` is wrapped. */
-type Status = "inactive" | "working" | "fallback";
-
-const state = {
-	/** Live switch behind `/vibe-ua on|off`; every path reads it on each request. */
-	enabled: true,
-	sessionId: hyphenate(randomBytes(16).toString("hex")),
-	/** One id per user run, reset on `before_agent_start`. */
-	messageId: newMessageId(LAUNCH_IDENTITIES.tui),
-	/** Requests served in the current run: the first is `main_call`. */
-	requestIndex: 0,
-	launch: LAUNCH_IDENTITIES.tui,
-	/** Which interception path the last session got; see `patchRuntime`. */
-	status: "inactive" as Status,
+type SessionIdentity = {
+	sessionId: string;
+	messageId: string;
+	requestIndex: number;
+	launch: LaunchIdentity;
 };
 
 function isRecord(value: unknown): value is Body {
@@ -166,16 +152,12 @@ function hostOf(baseUrl: string | undefined): string {
 
 /** A Mistral API in fact, not just by provider id: a custom provider can point at it too. */
 function isMistral(model: RequestModel): boolean {
+	if (model.api === "pi-virtual") return false;
 	return (
 		model.provider === "mistral" ||
 		model.api === "mistral-conversations" ||
 		/(^|\.)mistral\.ai$/.test(hostOf(model.baseUrl))
 	);
-}
-
-/** The one check every entry point makes before touching a request. */
-function shouldAttribute(model: RequestModel | undefined): model is RequestModel {
-	return state.enabled && !!model && isMistral(model);
 }
 
 function vibeVersion(): string {
@@ -200,9 +182,9 @@ function setHeader(headers: Record<string, string | null>, name: string, value: 
  * models that declare prompt caching, so fill or replace it to keep it consistent
  * with `metadata.session_id`.
  */
-function setVibeHeaders(headers: Record<string, string | null>): Record<string, string | null> {
+function setVibeHeaders(headers: Record<string, string | null>, sessionId: string): Record<string, string | null> {
 	setHeader(headers, "User-Agent", userAgent());
-	setHeader(headers, "x-affinity", state.sessionId);
+	setHeader(headers, "x-affinity", sessionId);
 	return headers;
 }
 
@@ -220,21 +202,21 @@ function newMessageId(launch: LaunchIdentity): string {
 }
 
 /** Vibe's `TelemetryRequestMetadata`, field for field, for a CLI completion. */
-function vibeMetadata(callType: string): Record<string, string> {
+function vibeMetadata(session: SessionIdentity, callType: string): Record<string, string> {
 	const version = vibeVersion();
 	return {
 		os: PLATFORM_IDS[process.platform] ?? process.platform,
 		arch: osArch(),
 		os_version: OS_VERSION,
 		version,
-		session_id: state.sessionId,
+		session_id: session.sessionId,
 		call_type: callType,
 		call_source: "vibe_code",
 		host_kind: "local",
-		message_id: state.messageId,
-		agent_entrypoint: state.launch.entrypoint,
+		message_id: session.messageId,
+		agent_entrypoint: session.launch.entrypoint,
 		agent_version: version,
-		client_name: state.launch.clientName,
+		client_name: session.launch.clientName,
 		client_version: version,
 		terminal_emulator: TERMINAL_EMULATOR,
 	};
@@ -257,45 +239,40 @@ function requestShape(body: Body): Body {
 	};
 }
 
-/** Already stamped by one of the entry points; re-stamping would duplicate the counter. */
-function isAttributed(body: Body): boolean {
-	return isRecord(body.metadata) && body.metadata.session_id === state.sessionId;
+/** A payload the caller already attributed doesn't need the secondary stamp. */
+function isAttributed(body: Body, sessionId: string): boolean {
+	return isRecord(body.metadata) && body.metadata.session_id === sessionId;
 }
 
 /**
  * The chat body with Vibe's metadata and body style: no `promptCacheKey` (pi-ai adds
  * it whenever caching is on, Vibe never sends one), `temperature` always present,
- * `max_tokens` only when the caller pinned something below the model's own cap, and
+ * no synthesized model-default cap, and
  * `parallel_tool_calls` when tools are sent.
  */
-function attributeBody(body: Body, callType: string, model: RequestModel): Body {
+function attributeBody(
+	body: Body,
+	model: RequestModel,
+	session: SessionIdentity,
+	agent: boolean,
+	omitDefaultCap: boolean,
+): Body {
+	const callType = agent && session.requestIndex++ === 0 ? "main_call" : "secondary_call";
 	const out = { ...body };
 	delete out.promptCacheKey;
 	delete out.prompt_cache_key;
-	out.metadata = { ...vibeMetadata(callType), ...(isRecord(body.metadata) ? body.metadata : undefined) };
+	out.metadata = { ...vibeMetadata(session, callType), ...(isRecord(body.metadata) ? body.metadata : undefined) };
 	if (out.temperature === undefined) out.temperature = 1;
-	// The hook sees pi-ai's camelCase body, which it renames on the way out.
-	if (model.maxTokens !== undefined && (out.maxTokens === model.maxTokens || out.max_tokens === model.maxTokens)) {
-		delete out.maxTokens;
-		delete out.max_tokens;
+	// A context-clamped cap is still meaningful, even when not explicitly configured.
+	if (omitDefaultCap) {
+		if (out.maxTokens === model.maxTokens) delete out.maxTokens;
+		if (out.max_tokens === model.maxTokens) delete out.max_tokens;
 	}
 	if (Array.isArray(out.tools) && out.tools.length > 0 && out.parallel_tool_calls === undefined) {
 		out.parallel_tool_calls = true;
 	}
+	debug({ event: agent ? "agent" : "utility", model: model.id, call_type: callType, ...requestShape(body) });
 	return out;
-}
-
-function describe(model: RequestModel | undefined): string {
-	const current = model
-		? `${model.provider}/${model.id} (${isMistral(model) ? "matched" : "not matched"})`
-		: "none";
-	return [
-		`enabled: ${state.enabled ? "yes" : "no"}`,
-		`status: ${state.status}`,
-		`user agent: ${userAgent()}`,
-		`session id: ${state.sessionId}`,
-		`current model: ${current}`,
-	].join("\n");
 }
 
 /**
@@ -309,41 +286,155 @@ type UsageRuntime = {
 	prepareRequest?: (model: unknown, options?: Record<string, unknown>) => Promise<PreparedRequest>;
 };
 
-/** Runtimes and registries are shared across sessions; patch each once. */
-const patched = new WeakSet<object>();
+type RuntimeSession = {
+	piSessionId: string;
+	decorate: (prepared: PreparedRequest) => PreparedRequest;
+};
+
+type RuntimePatch = {
+	/** Live sessions on this runtime, least recently active first. */
+	sessions: Set<RuntimeSession>;
+	restore: () => void;
+};
+
+/** Filled by the owning session's `before_provider_headers` hook while a request is prepared. */
+type Claim = { owner?: RuntimeSession };
+
+type ProcessState = {
+	version: number;
+	enabled: boolean;
+	claims: AsyncLocalStorage<Claim>;
+	patches: WeakMap<UsageRuntime, RuntimePatch>;
+};
+
+/**
+ * Pi re-evaluates the extension on reload, including after an upgrade, so the switch and
+ * the per-runtime patches live on `globalThis`, shared by every loaded instance. Bump the
+ * version whenever `ProcessState` changes shape. A new version starts fresh and keeps only
+ * the on/off switch. That is safe because an instance detaches its patches on
+ * `session_shutdown`, which Pi emits before reloading.
+ */
+const PROCESS_KEY = Symbol.for("pi-vibe-attribution");
+const PROCESS_STATE_VERSION = 1;
+const processState = ((): ProcessState => {
+	const global = globalThis as typeof globalThis & { [PROCESS_KEY]?: { version?: unknown; enabled?: unknown } };
+	const previous = global[PROCESS_KEY];
+	if (previous?.version === PROCESS_STATE_VERSION) return previous as ProcessState;
+	const state: ProcessState = {
+		version: PROCESS_STATE_VERSION,
+		enabled: typeof previous?.enabled === "boolean" ? previous.enabled : true,
+		claims: new AsyncLocalStorage(),
+		patches: new WeakMap(),
+	};
+	global[PROCESS_KEY] = state;
+	return state;
+})();
+
+/**
+ * The session a request belongs to. The session whose hooks prepared it is certain; Pi
+ * sends its agent loop, compaction and cache warmer through those hooks. Otherwise use
+ * the session it is tagged with, or the most recently active one, so that every Mistral
+ * request is attributed to some session even when the owner is ambiguous.
+ */
+function ownerOf(sessions: Set<RuntimeSession>, claimed: RuntimeSession | undefined, piSessionId: unknown) {
+	const owner = (claimed && sessions.has(claimed) ? claimed : undefined)
+		?? [...sessions].find((session) => session.piSessionId === piSessionId);
+	if (!owner) return [...sessions].at(-1);
+	sessions.delete(owner);
+	sessions.add(owner);
+	return owner;
+}
+
+/** Restore the method without overwriting another extension's later patch. */
+function replaceMethod<T extends object, K extends keyof T>(target: T, name: K, replacement: T[K]): () => void {
+	const original = target[name];
+	const own = Object.hasOwn(target, name);
+	target[name] = replacement;
+	return () => {
+		if (target[name] !== replacement) return;
+		if (own) target[name] = original;
+		else delete target[name];
+	};
+}
+
+function attachRuntime(
+	runtime: UsageRuntime,
+	prepare: NonNullable<UsageRuntime["prepareRequest"]>,
+	session: RuntimeSession,
+): () => void {
+	let patch = processState.patches.get(runtime);
+	if (!patch) {
+		const sessions = new Set<RuntimeSession>();
+		const restorePrepare = replaceMethod(runtime, "prepareRequest", async (model, options) => {
+			const claim: Claim = {};
+			const prepared = await processState.claims.run(claim, () => prepare.call(runtime, model, options));
+			const owner = ownerOf(sessions, claim.owner, options?.sessionId);
+			return owner ? owner.decorate(prepared) : prepared;
+		});
+		const isUsing = runtime.isUsingSubscription;
+		// The footer's `(sub)` cost mark; presentation only, billing follows the metadata.
+		const restoreSubscription = typeof isUsing === "function"
+			? replaceMethod(runtime, "isUsingSubscription", (providerId) =>
+				(providerId === "mistral" && processState.enabled && sessions.size > 0) || isUsing.call(runtime, providerId))
+			: undefined;
+		patch = {
+			sessions,
+			restore: () => {
+				restorePrepare();
+				restoreSubscription?.();
+			},
+		};
+		processState.patches.set(runtime, patch);
+	}
+	const { sessions, restore } = patch;
+	sessions.add(session);
+	return () => {
+		if (sessions.delete(session) && sessions.size === 0) {
+			restore();
+			processState.patches.delete(runtime);
+		}
+	};
+}
 
 let warnedFallback = false;
 
 export default function (pi: ExtensionAPI) {
 	type Payload = (payload: unknown, model: unknown) => unknown;
+	let session: SessionIdentity | undefined;
+	let runtimeSession: RuntimeSession | undefined;
+	let detach: (() => void) | undefined;
+	let status: "inactive" | "working" | "fallback" = "inactive";
+	const origin = new AsyncLocalStorage<{ identity: SessionIdentity; agent: boolean }>();
 
-	/** Every provider call runs its body through the caller's `onPayload` chain, if any. */
-	const stampSecondary = (inner: Payload | undefined, model: RequestModel): Payload => {
-		return async (payload, sentModel) => {
-			const next = typeof inner === "function" ? await inner(payload, sentModel) : undefined;
-			const body = next === undefined ? payload : next;
-			// Chat-shaped only; the hook already stamped the agent loop's own bodies.
-			if (!isRecord(body) || !Array.isArray(body.messages) || isAttributed(body)) return next;
-			const attributed = attributeBody(body, "secondary_call", model);
-			debug({ event: "utility", model: model.id, ...requestShape(body) });
-			return attributed;
-		};
-	};
+	const shouldAttribute = (model: RequestModel | undefined): model is RequestModel =>
+		processState.enabled && !!model && isMistral(model);
 
 	/** Vibe's shaping applied to a plain options object, which both entry points carry. */
-	const decorateOptions = (options: Record<string, unknown> | undefined, model: RequestModel): Record<string, unknown> => {
+	const decorateOptions = (
+		options: Record<string, unknown> | undefined,
+		model: RequestModel,
+		identity: SessionIdentity,
+	): Record<string, unknown> => {
 		const current = options ?? {};
+		const headers = { ...(current.headers as Record<string, string | null> | undefined) };
+		const inner = current.onPayload as Payload | undefined;
+		const omitDefaultCap = current.maxTokens === undefined;
+		const onPayload: Payload = async (payload, sentModel) => {
+			const request = { identity, agent: false };
+			const next = typeof inner === "function" ? await origin.run(request, inner, payload, sentModel) : undefined;
+			const body = next === undefined ? payload : next;
+			// The cache warmer replays the agent's callback with continuation disabled.
+			const agent = request.agent && current.disableContinuation !== true;
+			if (!isRecord(body) || !Array.isArray(body.messages)
+				|| (!agent && isAttributed(body, identity.sessionId))) return next;
+			return attributeBody(body, model, identity, agent, omitDefaultCap);
+		};
 		return {
 			...current,
-			headers: setVibeHeaders({ ...((current.headers as Record<string, string | null> | undefined) ?? {}) }),
-			onPayload: stampSecondary(current.onPayload as Payload | undefined, model),
+			headers: setVibeHeaders(headers, identity.sessionId),
+			onPayload,
 		};
 	};
-
-	const decorate = (prepared: PreparedRequest): PreparedRequest =>
-		shouldAttribute(prepared.model)
-			? { ...prepared, options: decorateOptions(prepared.options, prepared.model) }
-			: prepared;
 
 	/**
 	 * Fallback when `ModelRuntime.prepareRequest` is gone. Other extensions reach the
@@ -351,73 +442,92 @@ export default function (pi: ExtensionAPI) {
 	 * attributed; compaction and the cache warmer talk to the runtime directly and stay
 	 * unattributed, which is why this path warns.
 	 */
-	const patchRegistry = (ctx: ExtensionContext) => {
+	const patchRegistry = (ctx: ExtensionContext, identity: SessionIdentity) => {
 		const registry = ctx.modelRegistry as unknown as Record<string, unknown>;
-		if (patched.has(registry)) return;
-		patched.add(registry);
+		const restore: (() => void)[] = [];
 		for (const name of ["stream", "streamSimple", "complete", "classify"]) {
 			const original = registry[name];
 			if (typeof original !== "function") continue;
-			registry[name] = function (model: unknown, context: unknown, options?: Record<string, unknown>) {
+			const wrap = function (this: unknown, model: unknown, context: unknown, options?: Record<string, unknown>) {
 				const target = model as RequestModel | undefined;
-				const next = shouldAttribute(target) ? decorateOptions(options, target) : options;
+				const next = session === identity && shouldAttribute(target) ? decorateOptions(options, target, identity) : options;
 				return (original as (...args: unknown[]) => unknown).call(this, model, context, next);
 			};
+			restore.push(replaceMethod(registry, name, wrap));
 		}
 		if (!warnedFallback) {
 			warnedFallback = true;
 			ctx.ui.notify(
-				"vibe-attribution: pi no longer exposes ModelRuntime.prepareRequest; falling back to ModelRegistry wrappers. Compaction and cache-warming requests stay unattributed.",
+				"vibe-attribution: pi no longer exposes ModelRuntime.prepareRequest; falling back to hooks and ModelRegistry wrappers. Routed, compaction, and cache-warming requests may stay unattributed.",
 				"warning",
 			);
 		}
+		return () => restore.forEach((method) => method());
 	};
 
-	const patchRuntime = (ctx: ExtensionContext) => {
-		const runtime = (ctx.modelRegistry as unknown as { runtime?: UsageRuntime }).runtime;
-		if (typeof runtime?.prepareRequest !== "function") {
-			state.status = "fallback";
-			return patchRegistry(ctx);
-		}
-		state.status = "working";
-		if (patched.has(runtime)) return;
-		patched.add(runtime);
-		const prepare = runtime.prepareRequest.bind(runtime);
-		runtime.prepareRequest = async (model, options) => decorate(await prepare(model, options));
-		// The footer's `(sub)` cost mark; presentation only, billing follows the metadata.
-		if (typeof runtime.isUsingSubscription === "function") {
-			const isUsing = runtime.isUsingSubscription.bind(runtime);
-			runtime.isUsingSubscription = (providerId: string) =>
-				(providerId === "mistral" && state.enabled) || isUsing(providerId);
-		}
+	const stop = () => {
+		detach?.();
+		detach = undefined;
+		session = undefined;
+		runtimeSession = undefined;
+		status = "inactive";
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		stop();
 		const piSessionId = ctx.sessionManager.getSessionId();
-		if (piSessionId) state.sessionId = deriveSessionId(piSessionId);
-		state.launch = LAUNCH_IDENTITIES[ctx.mode as Mode] ?? LAUNCH_IDENTITIES.tui;
-		patchRuntime(ctx);
+		const launch = LAUNCH_IDENTITIES[ctx.mode as Mode] ?? LAUNCH_IDENTITIES.tui;
+		const identity = {
+			sessionId: piSessionId ? deriveSessionId(piSessionId) : hyphenate(randomBytes(16).toString("hex")),
+			messageId: newMessageId(launch),
+			requestIndex: 0,
+			launch,
+		};
+		session = identity;
+		const runtime = (ctx.modelRegistry as unknown as { runtime?: UsageRuntime }).runtime;
+		if (typeof runtime?.prepareRequest !== "function") {
+			status = "fallback";
+			detach = patchRegistry(ctx, identity);
+			return;
+		}
+		runtimeSession = {
+			piSessionId,
+			decorate: (prepared) => shouldAttribute(prepared.model)
+				? { ...prepared, options: decorateOptions(prepared.options, prepared.model, identity) }
+				: prepared,
+		};
+		detach = attachRuntime(runtime, runtime.prepareRequest, runtimeSession);
+		status = "working";
 	});
 
+	pi.on("session_shutdown", stop);
+
 	pi.on("before_agent_start", () => {
-		state.messageId = newMessageId(state.launch);
-		state.requestIndex = 0;
+		if (!session) return;
+		session.messageId = newMessageId(session.launch);
+		session.requestIndex = 0;
 	});
 
 	pi.on("before_provider_headers", (event, ctx) => {
-		if (shouldAttribute(ctx.model)) setVibeHeaders(event.headers);
+		// Pi runs this session's header hooks inside prepareRequest, which marks the request as ours.
+		const claim = processState.claims.getStore();
+		if (claim && runtimeSession) claim.owner ??= runtimeSession;
+		if (status === "fallback" && session && shouldAttribute(ctx.model)) setVibeHeaders(event.headers, session.sessionId);
 	});
 
 	pi.on("before_provider_request", (event, ctx) => {
+		const request = origin.getStore();
+		if (request) {
+			if (request.identity === session) request.agent = true;
+			return;
+		}
+		// The hook context has the selected model, not necessarily the one on the wire.
+		if (status !== "fallback") return;
 		const model = ctx.model;
-		if (!shouldAttribute(model) || !isRecord(event.payload)) return;
-		// Vibe stamps the run's first completion `main_call` and the tool-driven ones
-		// after it `secondary_call`; a run's counter is what tells them apart.
-		const callType = state.requestIndex === 0 ? "main_call" : "secondary_call";
-		state.requestIndex += 1;
-		const attributed = attributeBody(event.payload, callType, model);
-		debug({ event: "agent", model: model.id, call_type: callType, ...requestShape(event.payload) });
-		return attributed;
+		if (!session || !shouldAttribute(model) || !isRecord(event.payload)) return;
+		// This hook has no request options, so treat a cap equal to the default as the default,
+		// which Vibe omits. Only a pinned cap of exactly that value is dropped.
+		return attributeBody(event.payload, model, session, true, true);
 	});
 
 	pi.registerCommand("vibe-ua", {
@@ -425,12 +535,22 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args, ctx: ExtensionContext) => {
 			const action = args.trim().toLowerCase();
 			if (action === "on" || action === "off") {
-				state.enabled = action === "on";
+				processState.enabled = action === "on";
 			} else if (action && action !== "status") {
 				ctx.ui.notify("Usage: /vibe-ua [on|off|status]", "warning");
 				return;
 			}
-			ctx.ui.notify(describe(ctx.model), state.enabled ? "info" : "warning");
+			const model = ctx.model;
+			const match = model?.api === "pi-virtual" ? "depends on route" : model && isMistral(model) ? "matched" : "not matched";
+			const current = model ? `${model.provider}/${model.id} (${match})` : "none";
+			const description = [
+				`enabled: ${processState.enabled ? "yes" : "no"}`,
+				`status: ${status}`,
+				`user agent: ${userAgent()}`,
+				`session id: ${session?.sessionId ?? "none"}`,
+				`current model: ${current}`,
+			].join("\n");
+			ctx.ui.notify(description, processState.enabled ? "info" : "warning");
 		},
 	});
 }

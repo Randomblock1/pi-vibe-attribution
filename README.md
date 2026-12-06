@@ -61,7 +61,7 @@ parallel_tool_calls         true when tools are sent
 
 ```text
 /vibe-ua            show state and the generated headers
-/vibe-ua off        temporarily stop rewriting for this process
+/vibe-ua off        stop rewriting until re-enabled or the process exits
 /vibe-ua on         resume
 ```
 
