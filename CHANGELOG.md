@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1] - 2026-12-06
+
+- Keep `/vibe-ua off` effective across reloads and isolate attribution state per Pi session.
+- When several Pi sessions share one process, attribute each request to the session that
+  made it. If the session can't be determined, use the most recently active one.
+- Attribute virtual-model requests based on the resolved provider, not the selected alias.
+- Preserve explicitly requested output caps, even when they equal the model default.
+
 ## [0.1.0] - 2026-12-02
 
 Initial release.

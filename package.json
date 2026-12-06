@@ -1,6 +1,6 @@
 {
   "name": "pi-vibe-attribution",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Attribute pi's Mistral requests to your Vibe plan, the way Vibe does",
   "type": "module",
   "license": "MIT",
