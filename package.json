@@ -1,7 +1,7 @@
 {
   "name": "pi-vibe-attribution",
   "version": "0.1.1",
-  "description": "Attribute pi's Mistral requests to your Vibe plan, the way Vibe does",
+  "description": "Let pi's built-in Mistral provider use your Vibe plan quota. Zero setup.",
   "type": "module",
   "license": "MIT",
   "author": "Randomblock1",
@@ -10,7 +10,7 @@
     "pi",
     "mistral",
     "vibe",
-    "attribution",
+    "subscription",
     "billing"
   ],
   "files": [
