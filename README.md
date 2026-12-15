@@ -3,7 +3,7 @@
 A [pi](https://pi.dev) package that makes pi's Mistral requests carry the same
 attribution as the [Vibe](https://github.com/mistralai/mistral-vibe) CLI, so they draw
 from the Vibe/Monthly Plan allowance instead of the Included API one. It also
-tells Pi that it's using a subscription.
+tells Pi that it's using a subscription. The Pi counterpart of [opencode-vibe-attribution](https://github.com/Randomblock1/opencode-vibe-attribution).
 
 Mistral decides which allowance a chat completion draws from by the **request body**,
 not the header. Measured on a real Vibe subscription:
