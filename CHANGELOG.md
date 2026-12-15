@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0] - 2026-12-14
+
+Checked against the Vibe 3.2.3 sources and requests captured from its CLI.
+
+- `metadata.arch` is the system's name for the CPU, as Vibe's `platform.machine()` reports
+  it (`x86_64`, `aarch64`, `amd64` on Windows), not Node's (`x64`). Apple Silicon was
+  already right, which is where the 3.2.0 fixture was recorded.
+- Metadata keys are in the order Vibe serializes them.
+- rpc mode describes an ACP client the way Vibe does: `client_name` `vibe_acp_client` and
+  `client_version` `unknown` (the placeholders for an editor that names neither), terminal
+  `unknown`, and a UUID message id. `vibe_acp` is only Vibe's crash-report tag.
+- Default Vibe version 3.2.3; the differential fixture is re-recorded from it and now also
+  holds the key order.
+- `os_version` falls back to `/usr/lib/os-release`, as Vibe does.
+
 ## [0.1.1] - 2026-12-06
 
 - Keep `/vibe-ua off` effective across reloads and isolate attribution state per Pi session.

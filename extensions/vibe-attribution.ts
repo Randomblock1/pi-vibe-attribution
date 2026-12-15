@@ -12,13 +12,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { arch as osArch, homedir, release as osRelease } from "node:os";
-import { createHash, randomBytes } from "node:crypto";
+import { arch as osArch, homedir, machine as osMachine, release as osRelease } from "node:os";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 /** Track `vibe/__init__.py` of the release being attributed against. */
-const DEFAULT_VIBE_VERSION = "3.2.0";
+const DEFAULT_VIBE_VERSION = "3.2.3";
 
 /** Vibe's `backend == "mistral"` branch prefixes the stock SDK product onto the UA. */
 const SDK_PRODUCT = "mistral-client-python";
@@ -42,25 +42,45 @@ function deriveSessionId(piSessionId: string): string {
 	return hyphenate(createHash("sha256").update(`vibe-attribution:${piSessionId}`).digest("hex"));
 }
 
-const OS_VERSION_SOURCES: Record<string, [path: string, patterns: RegExp[]]> = {
+/**
+ * Vibe's `platform.machine().lower()`: the system's name for the CPU (`x86_64`, `aarch64`,
+ * `amd64` on Windows), which is not Node's `os.arch()` (`x64`, `arm64`).
+ */
+function machineArch(): string {
+	if (process.platform === "win32") {
+		const reported = process.env.PROCESSOR_ARCHITEW6432 || process.env.PROCESSOR_ARCHITECTURE;
+		if (reported) return reported.toLowerCase();
+		return osArch() === "x64" ? "amd64" : osArch();
+	}
+	return osMachine().toLowerCase();
+}
+
+const OS_RELEASE_PATTERNS = [/^VERSION_ID=["']?([^"'\n]+)["']?/m, /^VERSION=["']?([^"'\n]+)["']?/m];
+
+/** Each platform's sources in the order Vibe reads them; the first file that exists is the one used. */
+const OS_VERSION_SOURCES: Record<string, [paths: string[], patterns: RegExp[]]> = {
 	darwin: [
-		"/System/Library/CoreServices/SystemVersion.plist",
+		["/System/Library/CoreServices/SystemVersion.plist"],
 		[/<key>ProductVersion<\/key>\s*<string>([^<]+)<\/string>/],
 	],
-	linux: ["/etc/os-release", [/^VERSION_ID="?([^"\n]+)"?/m, /^VERSION="?([^"\n]+)"?/m]],
+	linux: [["/etc/os-release", "/usr/lib/os-release"], OS_RELEASE_PATTERNS],
 };
 
 /** `get_platform_version()`: the product version (macOS `mac_ver()`), not the kernel. */
 function osVersion(): string {
-	const source = OS_VERSION_SOURCES[process.platform];
-	if (source) {
+	const [paths, patterns] = OS_VERSION_SOURCES[process.platform] ?? [[], []];
+	for (const path of paths) {
+		let text: string;
 		try {
-			const text = readFileSync(source[0], "utf8");
-			for (const pattern of source[1]) {
-				const match = pattern.exec(text);
-				if (match) return match[1].trim();
-			}
-		} catch {}
+			text = readFileSync(path, "utf8");
+		} catch {
+			continue;
+		}
+		for (const pattern of patterns) {
+			const match = pattern.exec(text);
+			if (match) return match[1].trim();
+		}
+		break;
 	}
 	return osRelease();
 }
@@ -101,6 +121,7 @@ function terminalEmulator(): string {
 	return "unknown";
 }
 
+const ARCH = machineArch();
 const OS_VERSION = osVersion();
 const TERMINAL_EMULATOR = terminalEmulator();
 
@@ -110,16 +131,28 @@ type RequestModel = Pick<Model<string>, "id" | "provider" | "api" | "baseUrl" | 
 type Mode = "tui" | "rpc" | "json" | "print";
 
 /**
- * How Vibe's own client of each kind describes itself (`ClientInfo` in
- * cli-rust/src/startup/mod.rs and headless/session.rs, entrypoint in acp/entrypoint.py).
+ * How the client of each kind describes itself to Vibe's app server (`ClientInfo` in
+ * cli-rust/src/startup/initialize.rs and headless/session.rs, `_client_descriptor` in
+ * acp/agent.py). Vibe's own clients report Vibe's version and their terminal. An ACP client
+ * is an editor: Vibe forwards the name and version it gave, and these are the placeholders
+ * for one that gave none.
  */
-type LaunchIdentity = { entrypoint: string; clientName: string };
+type LaunchIdentity = {
+	entrypoint: string;
+	clientName: string;
+	/** The client's own version, when it is not Vibe's. */
+	clientVersion?: string;
+	/** False for a client that reports no terminal, which Vibe sends as `unknown`. */
+	terminal: boolean;
+};
+
+const PROGRAMMATIC: LaunchIdentity = { entrypoint: "programmatic", clientName: "vibe_programmatic", terminal: true };
 
 const LAUNCH_IDENTITIES: Record<Mode, LaunchIdentity> = {
-	tui: { entrypoint: "cli", clientName: "vibe_rs" },
-	print: { entrypoint: "programmatic", clientName: "vibe_programmatic" },
-	json: { entrypoint: "programmatic", clientName: "vibe_programmatic" },
-	rpc: { entrypoint: "acp", clientName: "vibe_acp" },
+	tui: { entrypoint: "cli", clientName: "vibe_rs", terminal: true },
+	print: PROGRAMMATIC,
+	json: PROGRAMMATIC,
+	rpc: { entrypoint: "acp", clientName: "vibe_acp_client", clientVersion: "unknown", terminal: false },
 };
 
 type PreparedRequest = {
@@ -190,35 +223,40 @@ function setVibeHeaders(headers: Record<string, string | null>, sessionId: strin
 
 /**
  * A turn's user message id, in the shape the client this mode claims sends: the Rust
- * TUI mints `rs-<epoch nanos in hex>`, the headless client sends none and the app
- * server's `user-turn-<turn hex>-<n>` is what the request carries.
+ * TUI mints `rs-<epoch nanos in hex>`, the ACP agent a UUID, and the headless client sends
+ * none, so its requests carry the app server's `user-turn-<turn hex>-<n>`.
  */
 function newMessageId(launch: LaunchIdentity): string {
 	if (launch.entrypoint === "cli") {
 		const nanos = BigInt(Date.now()) * 1_000_000n + (process.hrtime.bigint() % 1_000_000n);
 		return `rs-${nanos.toString(16)}`;
 	}
+	if (launch.entrypoint === "acp") return randomUUID();
 	return `user-turn-${randomBytes(16).toString("hex")}-1`;
 }
 
-/** Vibe's `TelemetryRequestMetadata`, field for field, for a CLI completion. */
+/**
+ * Vibe's `TelemetryRequestMetadata` as it is serialized: every value a string, keys in the
+ * model's field order (the base model's, then the request's).
+ */
 function vibeMetadata(session: SessionIdentity, callType: string): Record<string, string> {
 	const version = vibeVersion();
+	const { launch } = session;
 	return {
+		agent_entrypoint: launch.entrypoint,
+		agent_version: version,
+		client_name: launch.clientName,
+		client_version: launch.clientVersion ?? version,
 		os: PLATFORM_IDS[process.platform] ?? process.platform,
-		arch: osArch(),
+		arch: ARCH,
 		os_version: OS_VERSION,
 		version,
+		terminal_emulator: launch.terminal ? TERMINAL_EMULATOR : "unknown",
 		session_id: session.sessionId,
 		call_type: callType,
 		call_source: "vibe_code",
 		host_kind: "local",
 		message_id: session.messageId,
-		agent_entrypoint: session.launch.entrypoint,
-		agent_version: version,
-		client_name: session.launch.clientName,
-		client_version: version,
-		terminal_emulator: TERMINAL_EMULATOR,
 	};
 }
 

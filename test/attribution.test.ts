@@ -86,7 +86,7 @@ test("keeps active sessions' identities and request counters independent", async
 	assert.equal(next.client_name, "vibe_rs");
 	assert.equal(next.call_type, "secondary_call");
 	assert.notEqual(other.session_id, main.session_id);
-	assert.equal(other.client_name, "vibe_acp");
+	assert.equal(other.client_name, "vibe_acp_client");
 	assert.equal(other.call_type, "main_call");
 });
 
@@ -127,13 +127,25 @@ test("replaces the UA and affinity headers, whatever case they arrive in", async
 test("follows pi's mode for launch identity", async () => {
 	const expectation: [string, string, string][] = [
 		["json", "programmatic", "vibe_programmatic"],
-		["rpc", "acp", "vibe_acp"],
+		["rpc", "acp", "vibe_acp_client"],
 	];
 	for (const [mode, entrypoint, clientName] of expectation) {
 		const { metadata } = await agentRequest(started({ mode }));
 		assert.equal(metadata?.agent_entrypoint, entrypoint, mode);
 		assert.equal(metadata?.client_name, clientName, mode);
 	}
+});
+
+test("an ACP client is the editor: its own version, no terminal, a UUID per message", async () => {
+	const { metadata } = await agentRequest(started({ mode: "rpc" }));
+	assert.ok(metadata);
+	assert.equal(metadata.client_version, "unknown");
+	assert.equal(metadata.terminal_emulator, "unknown");
+	assert.equal(metadata.agent_version, metadata.version, "the agent is still Vibe");
+	assert.match(metadata.message_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+	const { metadata: programmatic } = await agentRequest(started({ mode: "json" }));
+	assert.equal(programmatic?.client_version, programmatic?.version);
 });
 
 test("attributes calls that never reach the agent hooks as secondary, without stamping a body twice", async () => {

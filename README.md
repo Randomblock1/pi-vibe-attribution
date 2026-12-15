@@ -35,23 +35,25 @@ provider in place, whatever you authenticate it with.
 ## What a request carries
 
 ```text
-User-Agent                  mistral-client-python/Mistral-Vibe/3.2.0
+User-Agent                  mistral-client-python/Mistral-Vibe/3.2.3
 x-affinity                  the session id (Vibe routes prompt-cache affinity on it)
-metadata.os                 darwin | windows | linux      arch: os.arch()
-metadata.os_version         product version (macOS SystemVersion plist)
-metadata.version            Vibe version, same as agent_version and client_version
-metadata.session_id         Vibe's uuid-shaped id, derived from pi's session id
-metadata.message_id         one per user run: rs-<epoch nanos in hex> for the TUI,
-                            user-turn-<turn hex>-<n> for the programmatic entrypoint
-metadata.call_type          main_call for a run's first request, secondary_call after
-metadata.call_source        vibe_code                     host_kind: local
 metadata.agent_entrypoint &
 metadata.client_name        follow pi's mode:
-                                tui   -> cli        / vibe_rs
+                                tui   -> cli          / vibe_rs
                                 print -> programmatic / vibe_programmatic
                                 json  -> programmatic / vibe_programmatic
-                                rpc   -> acp        / vibe_acp
-metadata.terminal_emulator  port of Vibe's cli-rust terminal detection
+                                rpc   -> acp          / vibe_acp_client
+metadata.agent_version      Vibe version, same as version and client_version (an ACP
+                            client reports its own: "unknown")
+metadata.os                 darwin | windows | linux
+metadata.arch               Python's platform.machine(): x86_64, aarch64, arm64, amd64
+metadata.os_version         product version (os-release VERSION_ID, macOS SystemVersion)
+metadata.terminal_emulator  port of Vibe's cli-rust terminal detection ("unknown" for acp)
+metadata.session_id         Vibe's uuid-shaped id, derived from pi's session id
+metadata.call_type          main_call for a run's first request, secondary_call after
+metadata.call_source        vibe_code                     host_kind: local
+metadata.message_id         one per user run: rs-<epoch nanos in hex> for the TUI,
+                            user-turn-<turn hex>-1 for programmatic, a UUID for acp
 temperature                 always sent (Vibe's model default, 1.0)
 max_tokens                  when different from the default
 parallel_tool_calls         true when tools are sent
@@ -69,7 +71,7 @@ parallel_tool_calls         true when tools are sent
 
 | variable | purpose |
 |---|---|
-| `PI_VIBE_VERSION` | Vibe version stamped into the UA and metadata (default `3.2.0`) |
+| `PI_VIBE_VERSION` | Vibe version stamped into the UA and metadata (default `3.2.3`; set it to what `vibe --version` prints to track your install) |
 | `PI_VIBE_DEBUG` | append one JSON line per attributed request (path, or any value for `~/.pi/agent/vibe-attribution.log`) |
 
 ## What is not mirrored
@@ -78,6 +80,11 @@ parallel_tool_calls         true when tools are sent
   Guessing it would be worse than omitting it.
 - GrowthBook `experiments` / `experiment_attributes`: carried by telemetry events,
   never by a completion's metadata.
+- Telemetry: Vibe posts a `vibe.request_sent` event to `/v1/datalake/events` for every
+  completion, next to session lifecycle events. This package sends none, so an attributed
+  session has completions and no events.
+- Vibe's utility call types (`title_generation`, `smart_approve`, `follow_up`): pi does
+  not say what a utility completion is for, so every one is a `secondary_call`.
 - Transport and content shape: pi's `fetch` adds `accept-language` and
   `sec-fetch-mode`, and pi encodes content blocks, tool calls, and images its own way.
   Matching those means owning the HTTP client and every message encoder; this package

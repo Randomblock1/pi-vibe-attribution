@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { agentRequest, payload, started } from "./support/harness.ts";
 
 const fixture = JSON.parse(
-	readFileSync(new URL("./differential/vibe-3.2.0-headless.json", import.meta.url), "utf8"),
+	readFileSync(new URL("./differential/vibe-3.2.3-headless.json", import.meta.url), "utf8"),
 ) as {
 	client: string;
 	userAgent: string;
@@ -65,6 +65,8 @@ test("sends the same metadata fields with the same values", async () => {
 	const { metadata } = await shape("print");
 
 	assert.deepEqual(Object.keys(metadata).sort(), fixture.metadataKeys);
+	// The fixture keeps the metadata in the order Vibe serialized it.
+	assert.deepEqual(Object.keys(metadata), Object.keys(fixture.metadata), "same key order");
 
 	// Values that identify the client: same for every Vibe request of this kind, and
 	// the ones detection would read.
@@ -85,6 +87,12 @@ test("sends the same metadata fields with the same values", async () => {
 	for (const key of ["os", "arch", "os_version", "terminal_emulator"]) {
 		assert.ok(metadata[key], `${key} is sent`);
 		assert.equal(typeof metadata[key], typeof fixture.metadata[key], key);
+	}
+	// The CPU is named as Python names it (`x86_64`), not as Node does (`x64`): on the kind
+	// of host the fixture was recorded on, the value is the fixture's.
+	assert.notEqual(metadata.arch, "x64");
+	if (process.platform === "linux" && process.arch === "x64" && fixture.metadata.os === "linux") {
+		assert.equal(metadata.arch, fixture.metadata.arch);
 	}
 });
 
